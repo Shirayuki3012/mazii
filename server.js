@@ -8,7 +8,6 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = path.join(__dirname, 'data');
 const CARDS_FILE = path.join(DATA_DIR, 'cards.json');
-const PROGRESS_FILE = path.join(DATA_DIR, 'progress.json');
 const CACHE_FILE = path.join(DATA_DIR, 'cache.json');
 const UPLOADS_DIR = path.join(__dirname, 'uploads');
 
@@ -62,32 +61,18 @@ function createCardReference(card, index) {
     ref.wordType = normalizeWord(card.wordType);
   }
 
+  // Giữ lại field sinoVietnamese nếu có (dùng bởi add-sino-vietnamese.js)
+  // null có nghĩa là đã xử lý nhưng không có âm HV — vẫn giữ để không retry
+  if (card.sinoVietnamese !== undefined) {
+    ref.sinoVietnamese = card.sinoVietnamese === null
+      ? null
+      : normalizeWord(card.sinoVietnamese);
+  }
+
   return ref;
 }
 
 initializeCards();
-
-function readProgress() {
-  try {
-    if (!fs.existsSync(PROGRESS_FILE)) {
-      return { known: [], unknown: [] };
-    }
-    const raw = fs.readFileSync(PROGRESS_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    return {
-      known: Array.isArray(parsed.known) ? parsed.known : [],
-      unknown: Array.isArray(parsed.unknown) ? parsed.unknown : []
-    };
-  } catch (error) {
-    console.error('Error reading progress.json:', error);
-    return { known: [], unknown: [] };
-  }
-}
-
-function writeProgress(known, unknown) {
-  const data = { known, unknown };
-  fs.writeFileSync(PROGRESS_FILE, JSON.stringify(data, null, 2));
-}
 
 function readCards() {
   try {
@@ -293,25 +278,6 @@ app.get('/api/levels', (req, res) => {
   res.json({ levels });
 });
 
-app.get('/api/progress', (req, res) => {
-  const progress = readProgress();
-  res.json(progress);
-});
-
-app.put('/api/progress', (req, res) => {
-  const payload = req.body || {};
-  const known = Array.isArray(payload.known) ? payload.known.map(String) : [];
-  const unknown = Array.isArray(payload.unknown) ? payload.unknown.map(String) : [];
-
-  try {
-    writeProgress(known, unknown);
-    res.json({ message: 'Đã lưu tiến độ.', known: known.length, unknown: unknown.length });
-  } catch (error) {
-    console.error('Error writing progress.json:', error);
-    res.status(500).json({ message: 'Không thể lưu tiến độ.' });
-  }
-});
-
 app.put('/api/cards/:id', (req, res) => {
   const id = req.params.id;
   const payload = req.body || {};
@@ -502,6 +468,140 @@ app.get('/quiz', (req, res) => {
 
 app.get('/data', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'data.html'));
+});
+
+// ─── Gemini Chat (SSE streaming) ─────────────────────────────────────────────
+
+// Load .env nếu chưa được load (dự phòng khi không dùng dotenv)
+(function loadEnv() {
+  const envPath = path.join(__dirname, '.env');
+  if (!fs.existsSync(envPath)) return;
+  fs.readFileSync(envPath, 'utf8').split('\n').forEach((line) => {
+    const m = line.match(/^([^#=\s][^=]*)=(.*)/);
+    if (m && !process.env[m[1].trim()]) {
+      process.env[m[1].trim()] = m[2].trim();
+    }
+  });
+})();
+
+const GEMINI_API_KEY   = process.env.GEMINI_API_KEY || '';
+const GEMINI_MODEL_CHAT = process.env.GEMINI_MODEL || 'gemini-2.0-flash-lite';
+const GEMINI_STREAM_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL_CHAT}:streamGenerateContent?alt=sse&key=${GEMINI_API_KEY}`;
+
+// Các chế độ hỗ trợ
+const CHAT_MODES = {
+  quick: {
+    label: 'Nhanh',
+    system: 'Trả lời ngắn gọn trong 2-3 câu. Không dùng markdown phức tạp.'
+  },
+  normal: {
+    label: 'Bình thường',
+    system: 'Trả lời rõ ràng, đầy đủ nhưng súc tích. Dùng danh sách nếu cần.'
+  },
+  detailed: {
+    label: 'Chi tiết',
+    system: 'Trả lời toàn diện: phân tích cấu trúc từ, các nghĩa khác nhau, ví dụ câu, từ liên quan, cách dùng nâng cao, ghi chú văn hóa nếu có.'
+  }
+};
+
+function buildChatPrompt(card, question, mode) {
+  const modeConfig = CHAT_MODES[mode] || CHAT_MODES.normal;
+  const wordType = card.wordType ? ` (${card.wordType})` : '';
+
+  return {
+    systemInstruction: {
+      parts: [{
+        text: `Bạn là trợ lý học tiếng Nhật chuyên nghiệp, hỗ trợ người Việt học JLPT. ${modeConfig.system} Trả lời bằng tiếng Việt, giữ nguyên từ tiếng Nhật khi cần.`
+      }]
+    },
+    contents: [{
+      role: 'user',
+      parts: [{
+        text: `Từ đang học:\n• Từ: ${card.word}${wordType}\n• Phiên âm: ${card.phonetic}\n• Nghĩa: ${card.mean}\n• Cấp độ: JLPT ${card.level}\n\nCâu hỏi: ${question}`
+      }]
+    }],
+    generationConfig: {
+      temperature: 0.7,
+      maxOutputTokens: mode === 'detailed' ? 1024 : mode === 'quick' ? 256 : 512
+    }
+  };
+}
+
+app.post('/api/chat', async (req, res) => {
+  const { card, question, mode } = req.body || {};
+
+  if (!card || !question || !question.trim()) {
+    return res.status(400).json({ message: 'Thiếu card hoặc câu hỏi.' });
+  }
+
+  if (!GEMINI_API_KEY) {
+    return res.status(503).json({ message: 'Chưa cấu hình GEMINI_API_KEY trong .env' });
+  }
+
+  const safeMode = CHAT_MODES[mode] ? mode : 'normal';
+  const payload  = buildChatPrompt(card, question.trim(), safeMode);
+
+  // Thiết lập SSE
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  try {
+    const geminiRes = await fetch(GEMINI_STREAM_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(60000)
+    });
+
+    if (!geminiRes.ok) {
+      const errText = await geminiRes.text();
+      res.write(`data: ${JSON.stringify({ error: `Gemini lỗi ${geminiRes.status}` })}\n\n`);
+      res.end();
+      console.error('Gemini error:', errText.slice(0, 300));
+      return;
+    }
+
+    // Đọc SSE stream từ Gemini và forward về client
+    const reader = geminiRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop(); // giữ lại dòng chưa hoàn chỉnh
+
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const raw = line.slice(6).trim();
+        if (raw === '[DONE]') continue;
+
+        try {
+          const chunk = JSON.parse(raw);
+          const text = chunk?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (text) {
+            res.write(`data: ${JSON.stringify({ text })}\n\n`);
+          }
+        } catch {
+          // bỏ qua chunk lỗi parse
+        }
+      }
+    }
+
+    res.write('data: [DONE]\n\n');
+    res.end();
+  } catch (err) {
+    console.error('Chat stream error:', err.message);
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ error: 'Lỗi kết nối đến Gemini.' })}\n\n`);
+      res.end();
+    }
+  }
 });
 
 app.listen(PORT, () => {

@@ -506,7 +506,7 @@ function showWaitingState() {
   const quizWord = document.getElementById('quiz-word');
   const quizPhonetic = document.getElementById('quiz-phonetic');
   const quizMeaning = document.getElementById('quiz-meaning');
-  const quizLevel = document.getElementById('quiz-level');
+  const quizWordType = document.getElementById('quiz-word-type');
   const quizIndex = document.getElementById('quiz-index');
   const optionsEl = document.getElementById('quiz-options');
   const questionLabel = document.getElementById('quiz-question-label');
@@ -515,7 +515,7 @@ function showWaitingState() {
   if (quizWord) quizWord.textContent = '';
   if (quizPhonetic) quizPhonetic.textContent = '';
   if (quizMeaning) quizMeaning.textContent = '';
-  if (quizLevel) quizLevel.textContent = '-';
+  if (quizWordType) quizWordType.classList.add('hidden');
   if (optionsEl) optionsEl.innerHTML = '';
   if (quizIndex) {
     quizIndex.textContent = `${state.currentIndex + 1}/${state.quizItems.length}+`;
@@ -545,7 +545,7 @@ function showCurrentQuiz() {
   const quizWord = document.getElementById('quiz-word');
   const quizPhonetic = document.getElementById('quiz-phonetic');
   const quizMeaning = document.getElementById('quiz-meaning');
-  const quizLevel = document.getElementById('quiz-level');
+  const quizWordType = document.getElementById('quiz-word-type');
   const progressText = document.getElementById('progress-text');
   const progressBar = document.getElementById('progress-bar');
   const feedback = document.getElementById('quiz-feedback');
@@ -556,7 +556,14 @@ function showCurrentQuiz() {
   if (quizWord) quizWord.textContent = item.displayWord;
   if (quizPhonetic) quizPhonetic.textContent = item.card.phonetic;
   if (quizMeaning) quizMeaning.textContent = item.card.mean;
-  if (quizLevel) quizLevel.textContent = item.card.level;
+  if (quizWordType) {
+    if (item.card.wordType) {
+      quizWordType.textContent = item.card.wordType;
+      quizWordType.classList.remove('hidden');
+    } else {
+      quizWordType.classList.add('hidden');
+    }
+  }
 
   const readyCount = Math.max(state.quizItems.length, 1);
   const quizIndex = document.getElementById('quiz-index');

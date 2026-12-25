@@ -19,9 +19,16 @@ async function init() {
 
   if (isFlashcardPage()) {
     await loadProgress();
+    loadChatHistoryFromStorage();
     renderLevels();
     bindFlashcardEvents();
-    applyFilter();
+    bindChatEvents();
+    restoreStudyPosition();
+    // applyFilter() đã được gọi bên trong restoreStudyPosition(),
+    // nếu không có data cũ thì gọi ở đây để đảm bảo currentCards được build
+    if (!localStorage.getItem(STUDY_POS_KEY)) {
+      applyFilter();
+    }
     updateStats();
     showCurrentCard();
   }
@@ -46,29 +53,28 @@ async function loadCards() {
   state.cards = data.cards;
 }
 
+const PROGRESS_KEY = 'mazii_progress';
+
 async function loadProgress() {
   try {
-    const response = await fetch('/api/progress');
-    const data = await response.json();
+    const raw = localStorage.getItem(PROGRESS_KEY);
+    if (!raw) return;
+    const data = JSON.parse(raw);
     state.stats.known = new Set(data.known || []);
     state.stats.unknown = new Set(data.unknown || []);
   } catch (e) {
-    // Nếu lỗi thì giữ nguyên Set rỗng
+    // JSON lỗi — giữ Set rỗng
   }
 }
 
 async function saveProgress() {
   try {
-    await fetch('/api/progress', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        known: [...state.stats.known],
-        unknown: [...state.stats.unknown]
-      })
-    });
+    localStorage.setItem(PROGRESS_KEY, JSON.stringify({
+      known: [...state.stats.known],
+      unknown: [...state.stats.unknown]
+    }));
   } catch (e) {
-    // Lỗi mạng — bỏ qua, không crash UI
+    // quota — bỏ qua
   }
 }
 
@@ -114,6 +120,7 @@ function renderLevels() {
       applyFilter();
       updateStats();
       showCurrentCard();
+      saveStudyPosition();
     });
 
     levelList.appendChild(button);
@@ -199,6 +206,7 @@ function bindFlashcardEvents() {
       applyFilter();
       updateStats();
       showCurrentCard();
+      saveStudyPosition();
     });
   });
 
@@ -359,6 +367,7 @@ function bindFlashcardEvents() {
         });
         state.currentIndex = 0;
         state.currentCard = state.currentCards[0] || null;
+        saveStudyPosition();
         showCurrentCard();
       }
     });
@@ -824,6 +833,7 @@ function navigateCard(direction) {
 
   state.currentCard = state.currentCards[state.currentIndex];
   state.showingBack = false;
+  saveStudyPosition();
   showCurrentCard();
 }
 
@@ -850,6 +860,7 @@ function shuffleCards() {
   state.currentIndex = 0;
   state.currentCard = state.currentCards[0];
   state.showingBack = false;
+  saveStudyPosition();
   showCurrentCard();
 }
 
@@ -880,6 +891,7 @@ function showCurrentCard() {
     if (progressBar) progressBar.style.width = '0%';
     document.getElementById('word-type-badge')?.classList.add('hidden');
     document.getElementById('back-word-type')?.classList.add('hidden');
+    document.getElementById('back-sino-vietnamese')?.classList.add('hidden');
     return;
   }
 
@@ -920,6 +932,17 @@ function showCurrentCard() {
     }
   }
 
+  // Hiển thị âm Hán Việt
+  const sinoEl = document.getElementById('back-sino-vietnamese');
+  if (sinoEl) {
+    if (card.sinoVietnamese) {
+      sinoEl.textContent = card.sinoVietnamese;
+      sinoEl.classList.remove('hidden');
+    } else {
+      sinoEl.classList.add('hidden');
+    }
+  }
+
   const total = Math.max(state.currentCards.length, 1);
   const indexDisplay = state.currentCards.length ? `${state.currentIndex + 1}/${total}` : '0/0';
   if (cardIndex) cardIndex.textContent = indexDisplay;
@@ -942,6 +965,9 @@ function showCurrentCard() {
       flashcard.classList.toggle('is-flipped', isFlipped);
     }
   }
+
+  // Cập nhật context bar của chat panel
+  updateChatContext();
 }
 
 function updateStats() {
@@ -977,3 +1003,506 @@ function updateStats() {
 }
 
 init();
+
+// ─── Study Position Persistence ──────────────────────────────────────────────
+
+const STUDY_POS_KEY = 'mazii_study_pos';
+
+function saveStudyPosition() {
+  try {
+    const pos = {
+      levels:    [...state.selectedLevels],
+      filter:    state.filter,
+      cardWord:  state.currentCard?.word ?? null,
+      // Nếu đã xáo trộn (randomMode tắt nhưng thứ tự đã thay đổi qua nút Xáo trộn),
+      // hoặc randomMode đang bật — lưu thứ tự hiện tại của currentCards
+      shuffledOrder: state.currentCards?.map(c => c.word) ?? null,
+      randomMode:    state.randomMode
+    };
+    localStorage.setItem(STUDY_POS_KEY, JSON.stringify(pos));
+  } catch (e) { /* quota exceed — bỏ qua */ }
+}
+
+function restoreStudyPosition() {
+  try {
+    const raw = localStorage.getItem(STUDY_POS_KEY);
+    if (!raw) return;
+    const pos = JSON.parse(raw);
+
+    // Khôi phục levels
+    if (Array.isArray(pos.levels) && pos.levels.length) {
+      state.selectedLevels = new Set(pos.levels.filter(l => levelLabels.includes(l)));
+    }
+
+    // Khôi phục filter
+    if (['all', 'known', 'unknown', 'unmarked'].includes(pos.filter)) {
+      state.filter = pos.filter;
+      const radio = document.querySelector(`input[name="studyFilter"][value="${pos.filter}"]`);
+      if (radio) radio.checked = true;
+    }
+
+    // Đồng bộ lại UI level buttons và build currentCards theo filter
+    renderLevels();
+    applyFilter();
+
+    // Khôi phục thứ tự xáo trộn nếu có
+    if (Array.isArray(pos.shuffledOrder) && pos.shuffledOrder.length && state.currentCards.length) {
+      const wordToCard = new Map(state.currentCards.map(c => [c.word, c]));
+      const restored   = pos.shuffledOrder
+        .map(w => wordToCard.get(w))
+        .filter(Boolean);
+
+      // Chỉ áp dụng nếu restored có đủ số card (tránh mất card do data thay đổi)
+      if (restored.length === state.currentCards.length) {
+        state.currentCards = restored;
+      }
+    }
+
+    // Khôi phục randomMode
+    if (pos.randomMode === true) {
+      state.randomMode = true;
+      const btn = document.getElementById('random-mode-button');
+      if (btn) {
+        btn.textContent = 'Ngẫu nhiên: bật';
+        btn.classList.add('active');
+      }
+    }
+
+    // Khôi phục vị trí từ theo word
+    if (pos.cardWord && state.currentCards.length) {
+      const idx = state.currentCards.findIndex(c => c.word === pos.cardWord);
+      if (idx !== -1) {
+        state.currentIndex = idx;
+        state.currentCard  = state.currentCards[idx];
+      }
+    }
+  } catch (e) { /* JSON lỗi — bỏ qua */ }
+}
+
+// ─── Chat History Persistence ─────────────────────────────────────────────────
+
+const CHAT_HISTORY_KEY = 'mazii_chat_history';
+
+// Cấu trúc: { [word]: [ {role:'user'|'ai'|'error', text:string, isHtml:bool} ] }
+let chatHistory = {};
+
+function loadChatHistoryFromStorage() {
+  try {
+    const raw = localStorage.getItem(CHAT_HISTORY_KEY);
+    chatHistory = raw ? JSON.parse(raw) : {};
+  } catch (e) {
+    chatHistory = {};
+  }
+}
+
+function saveChatHistoryToStorage() {
+  try {
+    localStorage.setItem(CHAT_HISTORY_KEY, JSON.stringify(chatHistory));
+  } catch (e) { /* quota — bỏ qua */ }
+}
+
+// Lưu 1 message vào lịch sử của từ hiện tại
+function persistChatMessage(word, role, text, isHtml) {
+  if (!word) return;
+  if (!chatHistory[word]) chatHistory[word] = [];
+  chatHistory[word].push({ role, text, isHtml: isHtml || false });
+  saveChatHistoryToStorage();
+}
+
+// Render lịch sử chat của 1 từ lên UI
+function renderChatHistory(word) {
+  const messagesEl = document.getElementById('chat-messages');
+  const emptyEl    = document.getElementById('chat-empty');
+  if (!messagesEl) return;
+
+  // Xóa tất cả bubble hiện tại
+  [...messagesEl.querySelectorAll('.chat-bubble')].forEach(el => el.remove());
+
+  const history = chatHistory[word] || [];
+
+  if (!history.length) {
+    if (emptyEl) emptyEl.style.display = '';
+    return;
+  }
+
+  if (emptyEl) emptyEl.style.display = 'none';
+
+  history.forEach(({ role, text, isHtml }) => {
+    const bubble = document.createElement('div');
+    bubble.className = `chat-bubble ${role}`;
+    if (isHtml) {
+      bubble.innerHTML = text;
+    } else {
+      bubble.textContent = text;
+    }
+    messagesEl.appendChild(bubble);
+  });
+
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+// Xóa lịch sử chat của từ hiện tại
+function clearChatForCurrentWord() {
+  const word = state.currentCard?.word;
+  if (word && chatHistory[word]) {
+    delete chatHistory[word];
+    saveChatHistoryToStorage();
+  }
+}
+
+const chatState = {
+  streaming: false,
+  abortController: null
+};
+
+// ── Bảng LaTeX → Unicode symbols ─────────────────────────────────────────────
+const LATEX_SYMBOLS = {
+  // Mũi tên
+  rightarrow: '→', Rightarrow: '⇒', leftarrow: '←', Leftarrow: '⇐',
+  leftrightarrow: '↔', Leftrightarrow: '⇔', uparrow: '↑', downarrow: '↓',
+  nearrow: '↗', searrow: '↘', swarrow: '↙', nwarrow: '↖',
+  to: '→', gets: '←', mapsto: '↦', longmapsto: '⟼',
+  // Toán tử & quan hệ
+  times: '×', div: '÷', pm: '±', mp: '∓', cdot: '·',
+  leq: '≤', geq: '≥', neq: '≠', approx: '≈', equiv: '≡',
+  sim: '∼', simeq: '≃', cong: '≅', propto: '∝',
+  lt: '<', gt: '>',
+  // Tập hợp
+  in: '∈', notin: '∉', subset: '⊂', supset: '⊃',
+  subseteq: '⊆', supseteq: '⊇', cup: '∪', cap: '∩',
+  emptyset: '∅', infty: '∞',
+  // Logic
+  forall: '∀', exists: '∃', neg: '¬', land: '∧', lor: '∨',
+  therefore: '∴', because: '∵',
+  // Hy Lạp (thường gặp)
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε',
+  theta: 'θ', lambda: 'λ', mu: 'μ', pi: 'π', sigma: 'σ',
+  phi: 'φ', psi: 'ψ', omega: 'ω',
+  Alpha: 'Α', Beta: 'Β', Gamma: 'Γ', Delta: 'Δ', Sigma: 'Σ',
+  Phi: 'Φ', Omega: 'Ω',
+  // Khác
+  degree: '°', circ: '∘', bullet: '•', ldots: '…', cdots: '⋯',
+  sqrt: '√', sum: '∑', prod: '∏', int: '∫',
+};
+
+function replaceLatex(text) {
+  // $\command$ hoặc $\command{arg}$ — thay bằng symbol hoặc arg
+  return text.replace(/\$\\([A-Za-z]+)(?:\{([^}]*)\})?\$/g, (match, cmd, arg) => {
+    const sym = LATEX_SYMBOLS[cmd];
+    if (sym) return arg ? `${sym}${arg}` : sym;
+    if (arg) return arg; // unknown command, trả về nội dung bên trong
+    return match;       // giữ nguyên nếu không nhận ra
+  })
+  // \command ngoài $...$ (không có dấu dollar)
+  .replace(/\\([A-Za-z]+)(?:\{([^}]*)\})?/g, (match, cmd, arg) => {
+    const sym = LATEX_SYMBOLS[cmd];
+    if (sym) return arg ? `${sym}${arg}` : sym;
+    if (arg) return arg;
+    return match;
+  });
+}
+
+// ── Markdown renderer cơ bản (không dùng thư viện ngoài) ────────────────────
+function renderMarkdown(text) {
+  // Xử lý LaTeX symbols trước khi escape HTML
+  text = replaceLatex(text);
+
+  let html = escapeHtml(text);
+
+  // Block-level: headings
+  html = html.replace(/^### (.+)$/gm, '<strong>$1</strong>');
+  html = html.replace(/^## (.+)$/gm, '<strong>$1</strong>');
+  html = html.replace(/^# (.+)$/gm, '<strong>$1</strong>');
+
+  // Bold **text** hoặc __text__
+  html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/__(.+?)__/g, '<strong>$1</strong>');
+
+  // Italic *text* hoặc _text_
+  html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
+  html = html.replace(/_([^_]+?)_/g, '<em>$1</em>');
+
+  // Inline code `code`
+  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+
+  // Unordered list
+  html = html.replace(/^[-•*] (.+)$/gm, '<li>$1</li>');
+  html = html.replace(/(<li>.*<\/li>\n?)+/g, (m) => `<ul>${m}</ul>`);
+
+  // Ordered list
+  html = html.replace(/^\d+\. (.+)$/gm, '<li>$1</li>');
+
+  // Horizontal rule
+  html = html.replace(/^---+$/gm, '<hr>');
+
+  // Paragraphs: wrap double-newline-separated blocks
+  html = html
+    .split(/\n{2,}/)
+    .map((block) => {
+      const trimmed = block.trim();
+      if (!trimmed) return '';
+      if (/^<(ul|ol|li|hr|strong|h[1-6])/.test(trimmed)) return trimmed;
+      return `<p>${trimmed.replace(/\n/g, '<br>')}</p>`;
+    })
+    .join('\n');
+
+  return html;
+}
+
+// ── Update context bar khi card thay đổi ────────────────────────────────────
+function updateChatContext() {
+  const card = state.currentCard;
+  const wordEl = document.getElementById('chat-context-word');
+  if (!wordEl) return;
+
+  wordEl.textContent = card ? card.word : '—';
+
+  // Tải lịch sử chat của từ mới
+  renderChatHistory(card?.word ?? null);
+}
+
+// ── Thêm bubble vào messages ─────────────────────────────────────────────────
+function appendBubble(role, content, isHtml = false, persist = true) {
+  const messagesEl = document.getElementById('chat-messages');
+  const emptyEl    = document.getElementById('chat-empty');
+  if (!messagesEl) return null;
+
+  if (emptyEl) emptyEl.style.display = 'none';
+
+  const bubble = document.createElement('div');
+  bubble.className = `chat-bubble ${role}`;
+
+  if (isHtml) {
+    bubble.innerHTML = content;
+  } else {
+    bubble.textContent = content;
+  }
+
+  messagesEl.appendChild(bubble);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+
+  // Lưu vào lịch sử (trừ bubble đang stream — sẽ lưu khi hoàn tất)
+  if (persist && state.currentCard) {
+    persistChatMessage(state.currentCard.word, role, content, isHtml);
+  }
+
+  return bubble;
+}
+
+// ── Gửi chat ─────────────────────────────────────────────────────────────────
+async function sendChat(question) {
+  const card = state.currentCard;
+  if (!card) return;
+
+  const mode = document.getElementById('chat-mode')?.value || 'normal';
+
+  // Hiển thị bubble user — lưu vào history ngay
+  appendBubble('user', question, false, true);
+
+  // Placeholder bubble AI — KHÔNG lưu ngay (đang stream)
+  const aiBubble = appendBubble('ai', '', true, false);
+  if (aiBubble) aiBubble.classList.add('streaming');
+
+  chatState.streaming = true;
+  chatState.abortController = new AbortController();
+  updateSendButton();
+
+  let fullText = '';
+
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ card, question, mode }),
+      signal: chatState.abortController.signal
+    });
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || `Lỗi ${res.status}`);
+    }
+
+    const reader  = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer    = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const raw = line.slice(6).trim();
+        if (raw === '[DONE]') continue;
+
+        try {
+          const chunk = JSON.parse(raw);
+          if (chunk.error) throw new Error(chunk.error);
+          if (chunk.text) {
+            fullText += chunk.text;
+            if (aiBubble) {
+              aiBubble.innerHTML = renderMarkdown(fullText);
+              document.getElementById('chat-messages').scrollTop = 9999;
+            }
+          }
+        } catch (parseErr) {
+          if (parseErr.message !== 'Unexpected end of JSON input') {
+            throw parseErr;
+          }
+        }
+      }
+    }
+
+    // Stream hoàn tất — lưu nội dung AI vào history
+    if (fullText && card.word === state.currentCard?.word) {
+      persistChatMessage(card.word, 'ai', renderMarkdown(fullText), true);
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      if (aiBubble && fullText) {
+        const stoppedHtml = renderMarkdown(fullText) + '<br><em style="color:var(--text-muted);font-size:12px">— đã dừng</em>';
+        aiBubble.innerHTML = stoppedHtml;
+        // Lưu nội dung đã stream được trước khi dừng
+        if (card.word === state.currentCard?.word) {
+          persistChatMessage(card.word, 'ai', stoppedHtml, true);
+        }
+      } else if (aiBubble) {
+        aiBubble.remove();
+        // Xóa user message đã lưu nếu AI không có gì
+        if (chatHistory[card.word]?.length) {
+          chatHistory[card.word].pop();
+          saveChatHistoryToStorage();
+        }
+      }
+    } else {
+      if (aiBubble) aiBubble.remove();
+      appendBubble('error', `⚠ ${err.message}`, false, false);
+    }
+  } finally {
+    if (aiBubble) aiBubble.classList.remove('streaming');
+    chatState.streaming = false;
+    chatState.abortController = null;
+    updateSendButton();
+  }
+}
+
+// ── Trạng thái nút gửi ───────────────────────────────────────────────────────
+function updateSendButton() {
+  const sendBtn  = document.getElementById('chat-send-btn');
+  const inputEl  = document.getElementById('chat-input');
+  if (!sendBtn) return;
+
+  if (chatState.streaming) {
+    // Đổi thành nút dừng
+    sendBtn.disabled = false;
+    sendBtn.title = 'Dừng';
+    sendBtn.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>`;
+  } else {
+    const hasText = inputEl?.value.trim().length > 0;
+    sendBtn.disabled = !hasText;
+    sendBtn.title = 'Gửi';
+    sendBtn.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>`;
+  }
+}
+
+// ── Auto-resize textarea ──────────────────────────────────────────────────────
+function autoResizeTextarea(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.min(el.scrollHeight, 120) + 'px';
+}
+
+// ── Open / close panel ───────────────────────────────────────────────────────
+function openChatPanel() {
+  const panel = document.getElementById('chat-panel');
+  const fab   = document.getElementById('chat-open-fab');
+  const shell = document.querySelector('.app-shell');
+  if (!panel) return;
+  panel.classList.remove('hidden');
+  fab?.classList.add('hidden');
+  shell?.classList.add('chat-open');
+  updateChatContext();
+}
+
+function closeChatPanel() {
+  const panel = document.getElementById('chat-panel');
+  const fab   = document.getElementById('chat-open-fab');
+  const shell = document.querySelector('.app-shell');
+  if (!panel) return;
+  panel.classList.add('hidden');
+  fab?.classList.remove('hidden');
+  shell?.classList.remove('chat-open');
+}
+
+// ── Bind events ──────────────────────────────────────────────────────────────
+function bindChatEvents() {
+  const panel      = document.getElementById('chat-panel');
+  if (!panel) return;
+
+  const toggleBtn  = document.getElementById('chat-toggle-btn');
+  const fabBtn     = document.getElementById('chat-open-fab');
+  const sendBtn    = document.getElementById('chat-send-btn');
+  const inputEl    = document.getElementById('chat-input');
+  const clearBtn   = document.getElementById('chat-clear-btn');
+  const messagesEl = document.getElementById('chat-messages');
+  const emptyEl    = document.getElementById('chat-empty');
+
+  // Mặc định: mở panel
+  openChatPanel();
+
+  // Đóng / mở
+  toggleBtn?.addEventListener('click', closeChatPanel);
+  fabBtn?.addEventListener('click', openChatPanel);
+
+  // Input: resize + enable/disable send
+  inputEl?.addEventListener('input', () => {
+    autoResizeTextarea(inputEl);
+    updateSendButton();
+  });
+
+  // Enter gửi, Shift+Enter xuống dòng
+  inputEl?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSendOrStop();
+    }
+  });
+
+  // Nút gửi / dừng
+  sendBtn?.addEventListener('click', handleSendOrStop);
+
+  function handleSendOrStop() {
+    if (chatState.streaming) {
+      chatState.abortController?.abort();
+      return;
+    }
+    const q = inputEl?.value.trim();
+    if (!q) return;
+    inputEl.value = '';
+    autoResizeTextarea(inputEl);
+    updateSendButton();
+    sendChat(q);
+  }
+
+  // Xóa lịch sử
+  clearBtn?.addEventListener('click', () => {
+    if (chatState.streaming) chatState.abortController?.abort();
+    if (messagesEl && emptyEl) {
+      [...messagesEl.querySelectorAll('.chat-bubble')].forEach((el) => el.remove());
+      emptyEl.style.display = '';
+    }
+    clearChatForCurrentWord();
+  });
+
+  // Suggestion buttons
+  document.querySelectorAll('.chat-suggestion-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const q = btn.textContent.trim();
+      if (inputEl) { inputEl.value = q; autoResizeTextarea(inputEl); updateSendButton(); }
+      sendChat(q);
+    });
+  });
+}

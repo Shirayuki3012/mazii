@@ -108,7 +108,10 @@
                   </div>
                   <div class="back-face">
                     <div class="question-label">WORD • PHONETIC • MEAN</div>
-                    <div class="back-word" id="back-word">おはようございます</div>
+                    <div class="back-word-row">
+                      <div class="back-word" id="back-word">おはようございます</div>
+                      <div class="sino-vietnamese hidden" id="back-sino-vietnamese"></div>
+                    </div>
                     <div class="back-phonetic" id="back-phonetic">ohayō gozaimasu</div>
                     <div class="back-meaning" id="mean-text">Chào buổi sáng</div>
                     <div class="separator"></div>
@@ -151,6 +154,64 @@
         </div>
       </section>
     </main>
+
+    <!-- ─── Chat Panel ─────────────────────────────────────────── -->
+    <aside class="chat-panel" id="chat-panel">
+      <div class="chat-panel-header">
+        <div class="chat-panel-title">
+          <span class="chat-panel-icon">✦</span>
+          Hỏi Gemini
+        </div>
+        <button class="chat-toggle-btn" id="chat-toggle-btn" aria-label="Đóng chat" title="Đóng / mở chat">✕</button>
+      </div>
+
+      <div class="chat-context-bar" id="chat-context-bar">
+        <span class="chat-context-word" id="chat-context-word">—</span>
+      </div>
+
+      <div class="chat-messages" id="chat-messages">
+        <div class="chat-empty" id="chat-empty">
+          <div class="chat-empty-icon">会</div>
+          <p>Hỏi bất cứ điều gì về từ đang hiển thị</p>
+          <div class="chat-suggestions" id="chat-suggestions">
+            <button class="chat-suggestion-btn">Cho ví dụ câu</button>
+            <button class="chat-suggestion-btn">Từ đồng nghĩa / trái nghĩa</button>
+            <button class="chat-suggestion-btn">Phân tích chữ Hán</button>
+            <button class="chat-suggestion-btn">Cách dùng nâng cao</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="chat-input-area">
+        <div class="chat-mode-row">
+          <label class="chat-mode-label" for="chat-mode">Chế độ</label>
+          <select class="chat-mode-select" id="chat-mode">
+            <option value="quick">⚡ Nhanh</option>
+            <option value="normal" selected>💬 Bình thường</option>
+            <option value="detailed">📖 Chi tiết</option>
+          </select>
+          <button class="chat-clear-btn" id="chat-clear-btn" title="Xóa lịch sử chat">Xóa</button>
+        </div>
+        <div class="chat-input-row">
+          <textarea
+            class="chat-textarea"
+            id="chat-input"
+            placeholder="Hỏi thêm về từ này…"
+            rows="1"
+            maxlength="500"
+            aria-label="Câu hỏi về từ đang học"
+          ></textarea>
+          <button class="chat-send-btn" id="chat-send-btn" aria-label="Gửi câu hỏi" disabled>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Nút mở chat khi panel đang đóng -->
+    <button class="chat-open-fab" id="chat-open-fab" aria-label="Mở chat Gemini" title="Hỏi Gemini">
+      <span>✦</span>
+    </button>
   </div>
 
   <script src="/static/app.js"></script>
